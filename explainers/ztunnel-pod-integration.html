@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pod + zTunnel Integration – How They Find Each Other</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #0f1419;
+            color: #e1e8ed;
+            padding: 2rem;
+            line-height: 1.6;
+        }
+        h1 {
+            text-align: center;
+            font-size: 2rem;
+            margin-bottom: 0.5rem;
+            color: #fff;
+        }
+        .subtitle {
+            text-align: center;
+            color: #8899a6;
+            margin-bottom: 2rem;
+            font-size: 1.1rem;
+        }
+        .section {
+            max-width: 960px;
+            margin: 0 auto 2rem;
+            background: #192734;
+            border-radius: 12px;
+            padding: 1.5rem 2rem;
+            border: 1px solid #2a3f4f;
+        }
+        .section h2 {
+            color: #1da1f2;
+            margin-bottom: 1rem;
+            font-size: 1.3rem;
+        }
+        .section h3 {
+            color: #71c9f8;
+            margin: 1.2rem 0 0.5rem;
+        }
+        .diagram {
+            background: #0d1117;
+            border-radius: 8px;
+            padding: 1.5rem;
+            margin: 1rem 0;
+            overflow-x: auto;
+            font-family: 'Courier New', monospace;
+            font-size: 0.82rem;
+            line-height: 1.8;
+            white-space: pre;
+            color: #c9d1d9;
+        }
+        .key-point {
+            background: #1a2f3f;
+            border-left: 4px solid #1da1f2;
+            padding: 0.75rem 1rem;
+            margin: 0.75rem 0;
+            border-radius: 0 6px 6px 0;
+        }
+        .warning-point {
+            background: #2f2a1a;
+            border-left: 4px solid #f0883e;
+            padding: 0.75rem 1rem;
+            margin: 0.75rem 0;
+            border-radius: 0 6px 6px 0;
+        }
+        .flow-steps {
+            list-style: none;
+            counter-reset: step;
+        }
+        .flow-steps li {
+            counter-increment: step;
+            padding: 0.75rem 0 0.75rem 3rem;
+            position: relative;
+            border-left: 2px solid #2a3f4f;
+            margin-left: 1rem;
+        }
+        .flow-steps li:last-child { border-left-color: transparent; }
+        .flow-steps li::before {
+            content: counter(step);
+            position: absolute;
+            left: -0.85rem;
+            top: 0.7rem;
+            width: 1.7rem;
+            height: 1.7rem;
+            background: #1da1f2;
+            color: #fff;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: bold;
+            font-size: 0.8rem;
+        }
+        .flow-steps li strong { color: #1da1f2; }
+        .actors {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 1rem;
+            margin: 1rem 0;
+        }
+        .actor-card {
+            background: #0d1117;
+            border-radius: 8px;
+            padding: 1rem;
+            border: 1px solid #2a3f4f;
+        }
+        .actor-card h4 {
+            margin-bottom: 0.4rem;
+        }
+        .actor-card p {
+            font-size: 0.9rem;
+            color: #8899a6;
+        }
+        .kubelet-color { color: #f778ba; }
+        .cni-color { color: #f0883e; }
+        .ztunnel-color { color: #d2a8ff; }
+        .istiod-color { color: #56d364; }
+        .kube-color { color: #79c0ff; }
+        .pod-color { color: #ffa657; }
+        .arrow { color: #f0883e; }
+        code {
+            background: #0d1117;
+            padding: 0.15rem 0.4rem;
+            border-radius: 3px;
+            font-size: 0.85em;
+        }
+        .phase-label {
+            display: inline-block;
+            background: #1da1f2;
+            color: #fff;
+            padding: 0.2rem 0.6rem;
+            border-radius: 4px;
+            font-size: 0.8rem;
+            font-weight: bold;
+            margin-bottom: 0.5rem;
+        }
+        .phase-label.orange { background: #f0883e; }
+        .phase-label.green { background: #3fb950; }
+        .phase-label.purple { background: #8b5cf6; }
+    </style>
+</head>
+<body>
+
+<h1>Pod + zTunnel Integration</h1>
+<p class="subtitle">What happens from <code>kubectl apply</code> to "traffic is encrypted" — all the moving pieces</p>
+
+<!-- SECTION: The Actors -->
+<div class="section">
+    <h2>The Moving Pieces</h2>
+    <p>Six components coordinate to integrate a new pod with zTunnel:</p>
+    <div class="actors">
+        <div class="actor-card">
+            <h4 class="kube-color">Kubernetes API Server</h4>
+            <p>Source of truth. Stores pod specs, triggers watches. Everyone else reacts to it.</p>
+        </div>
+        <div class="actor-card">
+            <h4 class="kubelet-color">Kubelet</h4>
+            <p>Node agent. Creates the pod sandbox, calls CNI plugins, starts containers.</p>
+        </div>
+        <div class="actor-card">
+            <h4 class="cni-color">Istio CNI Plugin</h4>
+            <p>Runs during pod network setup. Wires traffic redirection (iptables/eBPF) so traffic hits zTunnel.</p>
+        </div>
+        <div class="actor-card">
+            <h4 class="ztunnel-color">zTunnel (per-node)</h4>
+            <p>The L4 proxy. Handles mTLS, tunneling. One per node, manages all pods on that node.</p>
+        </div>
+        <div class="actor-card">
+            <h4 class="istiod-color">Istiod (Control Plane)</h4>
+            <p>Certificate authority + config distributor. Signs certs, pushes policy to zTunnel via xDS.</p>
+        </div>
+        <div class="actor-card">
+            <h4 class="pod-color">The New Pod</h4>
+            <p>Your workload. Knows nothing about any of this. Just opens sockets like normal.</p>
+        </div>
+    </div>
+    <div class="diagram">
+                                    <span class="kube-color">┌──────────────────┐</span>
+                                    <span class="kube-color">│  Kubernetes API  │</span>
+                                    <span class="kube-color">│     Server       │</span>
+                                    <span class="kube-color">└────────┬─────────┘</span>
+                                             │ watches/events
+                       ┌─────────────────────┼─────────────────────┐
+                       │                     │                     │
+                       ▼                     ▼                     ▼
+             <span class="kubelet-color">┌──────────────┐</span>    <span class="istiod-color">┌──────────────┐</span>    <span class="ztunnel-color">┌──────────────┐</span>
+             <span class="kubelet-color">│   Kubelet    │</span>    <span class="istiod-color">│   Istiod     │</span>    <span class="ztunnel-color">│   zTunnel    │</span>
+             <span class="kubelet-color">│   (node)     │</span>    <span class="istiod-color">│ (control pl) │</span>    <span class="ztunnel-color">│   (node)     │</span>
+             <span class="kubelet-color">└──────┬───────┘</span>    <span class="istiod-color">└──────────────┘</span>    <span class="ztunnel-color">└──────────────┘</span>
+                    │
+                    │ calls
+                    ▼
+             <span class="cni-color">┌──────────────┐</span>          <span class="pod-color">┌──────────────┐</span>
+             <span class="cni-color">│  Istio CNI   │</span>─────────▶<span class="pod-color">│   New Pod    │</span>
+             <span class="cni-color">│  Plugin      │</span> configures<span class="pod-color">│  (your app)  │</span>
+             <span class="cni-color">└──────────────┘</span>  network  <span class="pod-color">└──────────────┘</span>
+    </div>
+</div>
+
+<!-- SECTION: The Timeline -->
+<div class="section">
+    <h2>The Full Timeline</h2>
+    <p>From <code>kubectl apply -f deployment.yaml</code> to encrypted traffic — here's everything in order:</p>
+
+    <h3><span class="phase-label">Phase 1</span> Pod Scheduling & Sandbox Creation</h3>
+    <ol class="flow-steps">
+        <li>
+            <strong>User creates a pod</strong> — <code>kubectl apply</code> writes the Pod spec to the Kubernetes API server. The scheduler assigns it to a node.
+        </li>
+        <li>
+            <strong>Kubelet picks it up</strong> — Kubelet on the assigned node watches the API server, sees the new pod, and begins creating it. First step: create the <em>pod sandbox</em> (network namespace).
+        </li>
+        <li>
+            <strong>Kubelet calls CNI</strong> — Kubelet invokes the CNI plugin chain to set up networking for the pod's network namespace. This is where Istio hooks in.
+        </li>
+    </ol>
+
+    <h3><span class="phase-label orange">Phase 2</span> Traffic Redirection (Istio CNI)</h3>
+    <ol class="flow-steps" style="counter-reset: step 3;">
+        <li>
+            <strong>Istio CNI plugin runs</strong> — As part of the CNI chain, the Istio CNI plugin executes inside the pod's network namespace. It checks: is this namespace enrolled in ambient mesh?
+        </li>
+        <li>
+            <strong>iptables/eBPF rules installed</strong> — If yes, the CNI plugin installs redirection rules that capture all inbound and outbound traffic and route it to the local zTunnel. The pod cannot bypass this.
+        </li>
+        <li>
+            <strong>CNI notifies zTunnel</strong> — The CNI plugin signals to zTunnel (via a Unix domain socket) that a new pod has been added and provides the pod's network namespace file descriptor. zTunnel now knows it should handle this pod's traffic.
+        </li>
+    </ol>
+
+    <div class="key-point">
+        <strong>Why the fd matters:</strong> zTunnel needs the pod's network namespace fd so it can create listening sockets <em>inside</em> the pod's netns. This lets zTunnel transparently intercept without being in the pod itself.
+    </div>
+
+    <h3><span class="phase-label green">Phase 3</span> zTunnel Gets Identity & Config</h3>
+    <ol class="flow-steps" style="counter-reset: step 6;">
+        <li>
+            <strong>zTunnel watches the API server</strong> — zTunnel independently watches for Pod events. When it sees the new pod (or gets the CNI notification), it learns the pod's service account, namespace, and labels.
+        </li>
+        <li>
+            <strong>zTunnel requests a certificate from Istiod</strong> — zTunnel sends a CSR (Certificate Signing Request) to Istiod for the pod's SPIFFE identity: <code>spiffe://cluster.local/ns/{ns}/sa/{sa}</code>. If zTunnel already has a valid cert for this service account, it reuses it.
+        </li>
+        <li>
+            <strong>Istiod validates and signs</strong> — Istiod checks: does this zTunnel actually run on the node where this pod is scheduled? (Prevents a rogue zTunnel from stealing identities.) If valid, Istiod signs the cert and returns it.
+        </li>
+        <li>
+            <strong>zTunnel receives xDS configuration</strong> — Istiod also pushes relevant config via xDS: which services exist, authorization policies, routing rules. zTunnel now knows how to handle traffic for this pod.
+        </li>
+    </ol>
+
+    <h3><span class="phase-label purple">Phase 4</span> Pod Starts, Traffic Flows</h3>
+    <ol class="flow-steps" style="counter-reset: step 10;">
+        <li>
+            <strong>Kubelet starts the containers</strong> — Now that the network namespace is configured, Kubelet starts the actual application containers inside the pod. The app boots up.
+        </li>
+        <li>
+            <strong>App makes its first connection</strong> — The app opens a socket to some other service. The iptables/eBPF rules silently redirect it to zTunnel. zTunnel uses the cert to establish an mTLS HBONE tunnel to the remote zTunnel.
+        </li>
+        <li>
+            <strong>Inbound traffic arrives</strong> — When other services call this pod, their zTunnel connects to this node's zTunnel on port 15008. The local zTunnel verifies the caller's cert, checks authorization policy, then forwards plaintext to the pod.
+        </li>
+    </ol>
+</div>
+
+<!-- SECTION: Detailed Sequence -->
+<div class="section">
+    <h2>Detailed Sequence Diagram</h2>
+    <div class="diagram">
+<span class="kube-color">API Server</span>      <span class="kubelet-color">Kubelet</span>       <span class="cni-color">Istio CNI</span>      <span class="ztunnel-color">zTunnel</span>        <span class="istiod-color">Istiod</span>         <span class="pod-color">Pod</span>
+     │              │              │              │              │              │
+     │◀─ create ────│              │              │              │              │
+     │   pod spec   │              │              │              │              │
+     │              │              │              │              │              │
+     │── schedule ─▶│              │              │              │              │
+     │  (assigned   │              │              │              │              │
+     │   to node)   │              │              │              │              │
+     │              │              │              │              │              │
+     │              │─ create ────▶│              │              │              │
+     │              │  sandbox     │              │              │              │
+     │              │  (netns)     │              │              │              │
+     │              │              │              │              │              │
+     │              │─ invoke ────▶│              │              │              │
+     │              │  CNI chain   │              │              │              │
+     │              │              │              │              │              │
+     │              │              │── check: is ─▶              │              │
+     │              │              │   ns in mesh?│              │              │
+     │              │              │◀── yes ──────│              │              │
+     │              │              │              │              │              │
+     │              │              │─ install ────┼──────────────┼─────────────▶│
+     │              │              │  iptables    │              │  (in pod's   │
+     │              │              │  rules       │              │   netns)     │
+     │              │              │              │              │              │
+     │              │              │─ notify ────▶│              │              │
+     │              │              │  (unix sock) │              │              │
+     │              │              │  + netns fd  │              │              │
+     │              │              │              │              │              │
+     │              │◀─ CNI done ──│              │              │              │
+     │              │              │              │              │              │
+     │              │              │              │── CSR ──────▶│              │
+     │              │              │              │  (need cert  │              │
+     │              │              │              │   for sa/X)  │              │
+     │              │              │              │              │              │
+     │              │              │              │◀─ signed ────│              │
+     │              │              │              │   cert       │              │
+     │              │              │              │              │              │
+     │              │              │              │◀─ xDS push ──│              │
+     │              │              │              │  (policies,  │              │
+     │              │              │              │   services)  │              │
+     │              │              │              │              │              │
+     │              │─ start containers ─────────┼──────────────┼─────────────▶│
+     │              │              │              │              │         (app boots)
+     │              │              │              │              │              │
+     │              │              │              │◀─────────────┼── outbound ──│
+     │              │              │              │  (redirected │   conn       │
+     │              │              │              │   by iptables)              │
+     │              │              │              │              │              │
+     │              │              │              │══ mTLS to remote zTunnel ══▶│
+     │              │              │              │              │              │
+    </div>
+</div>
+
+<!-- SECTION: Traffic Redirection Detail -->
+<div class="section">
+    <h2>Traffic Redirection: How Packets Get to zTunnel</h2>
+    <p>The CNI plugin sets up rules so that the pod <em>cannot</em> send or receive traffic without going through zTunnel. Here's how:</p>
+
+    <h3>Outbound (pod → outside world)</h3>
+    <div class="diagram">
+<span class="pod-color">Pod (netns)</span>                                          <span class="ztunnel-color">zTunnel</span>
+┌─────────────────────────────────┐               ┌─────────────┐
+│                                 │               │             │
+│  App: connect(service-b:8080)   │               │             │
+│         │                       │               │             │
+│         ▼                       │               │             │
+│  ┌─────────────────────┐        │               │             │
+│  │ iptables/eBPF       │        │               │             │
+│  │ REDIRECT to :15001  │────────┼──────────────▶│  :15001     │
+│  └─────────────────────┘        │               │  (outbound  │
+│                                 │               │   listener) │
+└─────────────────────────────────┘               └─────────────┘
+
+  Original destination (service-b:8080) is preserved via
+  SO_ORIGINAL_DST / conntrack, so zTunnel knows where to send it.
+    </div>
+
+    <h3>Inbound (outside world → pod)</h3>
+    <div class="diagram">
+<span class="ztunnel-color">zTunnel</span>                                          <span class="pod-color">Pod (netns)</span>
+┌─────────────────┐                              ┌─────────────────────────┐
+│                 │                              │                         │
+│  :15008         │  (remote zTunnel connects    │                         │
+│  (HBONE listener)   via mTLS, sends traffic)  │                         │
+│       │         │                              │                         │
+│       ▼         │                              │                         │
+│  decrypt &      │                              │                         │
+│  verify certs   │                              │                         │
+│       │         │                              │                         │
+│       ▼         │                              │                         │
+│  check authz    │                              │                         │
+│  policy         │                              │                         │
+│       │         │                              │                         │
+│       └─────────┼─────────────────────────────▶│  :8080 (app listener)   │
+│   (plain TCP    │                              │                         │
+│    into pod)    │                              │                         │
+└─────────────────┘                              └─────────────────────────┘
+
+  zTunnel connects to the pod's actual port from within the pod's netns
+  (it has the netns fd from CNI setup).
+    </div>
+
+    <h3>How zTunnel enters the pod's network namespace</h3>
+    <div class="key-point">
+        zTunnel runs as a DaemonSet (one per node) in its own pod, but it receives the <strong>network namespace file descriptor</strong> of each workload pod from the CNI plugin. Using this fd, it can create sockets inside the workload pod's netns without being inside the pod itself. This is how it listens on :15001 (outbound capture) inside each pod's network namespace.
+    </div>
+</div>
+
+<!-- SECTION: Certificate Bootstrapping -->
+<div class="section">
+    <h2>Certificate Bootstrapping</h2>
+    <p>How does zTunnel get the right certificate for the new pod?</p>
+
+    <div class="diagram">
+<span class="ztunnel-color">zTunnel</span>                                    <span class="istiod-color">Istiod (CA)</span>                     <span class="kube-color">Kube API</span>
+    │                                          │                            │
+    │─── "I need a cert for                    │                            │
+    │     spiffe://cluster.local               │                            │
+    │     /ns/prod/sa/payment-svc" ───────────▶│                            │
+    │                                          │                            │
+    │    (includes: CSR + proof that           │── "Is pod X really on     │
+    │     this zTunnel is on the               │    this node with this    │
+    │     correct node)                        │    service account?" ────▶│
+    │                                          │                            │
+    │                                          │◀── "Yes, pod X is on      │
+    │                                          │     node-A, sa=payment" ──│
+    │                                          │                            │
+    │◀── signed X.509 certificate ─────────────│                            │
+    │    (short-lived: 24h default)            │                            │
+    │    (SPIFFE SAN embedded)                 │                            │
+    │                                          │                            │
+    </div>
+
+    <div class="key-point">
+        <strong>Identity verification chain:</strong><br>
+        1. zTunnel authenticates to Istiod using its <em>own</em> certificate (bootstrapped when zTunnel DaemonSet started)<br>
+        2. Istiod checks: "Does this zTunnel run on the node where this pod is scheduled?" (via Kubernetes API)<br>
+        3. Only if both checks pass does Istiod sign the cert<br>
+        4. This prevents a compromised zTunnel on Node-B from requesting certs for pods on Node-A
+    </div>
+
+    <h3>Certificate caching & sharing</h3>
+    <div class="key-point">
+        If multiple pods on the same node share the same service account, they share the same SPIFFE identity and thus the <strong>same certificate</strong>. zTunnel doesn't request a new cert per-pod — it requests per-identity. This is efficient: 50 replicas of the same deployment on one node = 1 cert.
+    </div>
+</div>
+
+<!-- SECTION: What "In the Mesh" Means -->
+<div class="section">
+    <h2>What Makes a Pod "In the Mesh"?</h2>
+    <p>Not every pod gets zTunnel integration. The CNI plugin decides based on namespace labels:</p>
+
+    <div class="diagram">
+# Enroll a namespace in ambient mesh:
+kubectl label namespace prod istio.io/dataplane-mode=ambient
+
+# What the CNI checks when a pod starts:
+if pod.namespace has label "istio.io/dataplane-mode=ambient":
+    → install redirection rules
+    → notify zTunnel
+else:
+    → skip, pod gets normal networking
+    </div>
+
+    <div class="warning-point">
+        <strong>Timing matters:</strong> The CNI plugin runs <em>before</em> the app containers start. This means traffic redirection is in place before the app sends its first packet. There is no window where traffic leaks unencrypted.
+    </div>
+
+    <h3>What if you label a namespace after pods are already running?</h3>
+    <div class="key-point">
+        Existing pods are <strong>not</strong> automatically enrolled — the CNI only runs at pod creation time. You need to restart (delete + recreate) existing pods for them to get the iptables rules. New pods in the namespace will automatically be enrolled.
+    </div>
+</div>
+
+<!-- SECTION: Failure Modes -->
+<div class="section">
+    <h2>What Can Go Wrong?</h2>
+
+    <h3>zTunnel is not ready when pod starts</h3>
+    <div class="key-point">
+        If zTunnel hasn't started yet (e.g., node just booted), the CNI plugin will <strong>block</strong> pod creation until zTunnel is available. The pod stays in <code>ContainerCreating</code> state. This prevents unencrypted traffic leaks.
+    </div>
+
+    <h3>Istiod is unreachable</h3>
+    <div class="key-point">
+        zTunnel caches certificates and config. If Istiod goes down, existing pods continue working with cached certs. New pods may be delayed if a brand-new identity needs its first cert. Cert rotation will fail if Istiod stays down past the cert TTL.
+    </div>
+
+    <h3>CNI plugin not installed</h3>
+    <div class="key-point">
+        Without the Istio CNI plugin, no traffic redirection happens. Pods communicate in plaintext. This is a silent failure — nothing errors, you just lose encryption. Always verify CNI is installed: <code>kubectl get pods -n istio-system -l k8s-app=istio-cni-node</code>
+    </div>
+
+    <div class="diagram">
+<strong>Health check summary:</strong>
+
+  Component          How to verify                                    Failure symptom
+  ──────────────────────────────────────────────────────────────────────────────────────
+  Istio CNI          kubectl get ds -n istio-system istio-cni-node   Pods start without redirection
+  zTunnel            kubectl get ds -n istio-system ztunnel          Pods stuck in ContainerCreating
+  Istiod             kubectl get pod -n istio-system -l app=istiod   New identities can't get certs
+  Namespace label    kubectl get ns prod --show-labels               Pods not enrolled
+    </div>
+</div>
+
+<!-- SECTION: Putting It All Together -->
+<div class="section">
+    <h2>Complete Picture: Node-Level View</h2>
+    <div class="diagram">
+┌─────────────────────────────────────── Node A ──────────────────────────────────────────┐
+│                                                                                          │
+│  <span class="ztunnel-color">┌─────────────────────────────────────────────────────────────────────────────┐</span>         │
+│  <span class="ztunnel-color">│  zTunnel DaemonSet Pod                                                     │</span>         │
+│  <span class="ztunnel-color">│                                                                             │</span>         │
+│  <span class="ztunnel-color">│  ┌──────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────────────┐   │</span>         │
+│  <span class="ztunnel-color">│  │ Cert     │  │ xDS client   │  │ HBONE proxy  │  │ Policy engine    │   │</span>         │
+│  <span class="ztunnel-color">│  │ Cache    │  │ (watches     │  │ (port 15008) │  │ (authz checks)   │   │</span>         │
+│  <span class="ztunnel-color">│  │          │  │  istiod)     │  │              │  │                  │   │</span>         │
+│  <span class="ztunnel-color">│  └──────────┘  └──────────────┘  └──────────────┘  └──────────────────┘   │</span>         │
+│  <span class="ztunnel-color">│                                                                             │</span>         │
+│  <span class="ztunnel-color">│  Holds netns fds for: Pod-1, Pod-2, Pod-3                                   │</span>         │
+│  <span class="ztunnel-color">└─────────────────────────────────────────────────────────────────────────────┘</span>         │
+│           │ creates sockets inside each pod's netns                                      │
+│           │                                                                              │
+│     ┌─────┼──────────────────────────────────────────────────────┐                       │
+│     │     ▼                    ▼                    ▼            │                       │
+│  <span class="pod-color">┌──────────────┐</span>      <span class="pod-color">┌──────────────┐</span>      <span class="pod-color">┌──────────────┐</span>                      │
+│  <span class="pod-color">│    Pod-1     │</span>      <span class="pod-color">│    Pod-2     │</span>      <span class="pod-color">│    Pod-3     │</span>                      │
+│  <span class="pod-color">│  (frontend)  │</span>      <span class="pod-color">│  (backend)   │</span>      <span class="pod-color">│  (database)  │</span>                      │
+│  <span class="pod-color">│              │</span>      <span class="pod-color">│              │</span>      <span class="pod-color">│              │</span>                      │
+│  <span class="pod-color">│ iptables:    │</span>      <span class="pod-color">│ iptables:    │</span>      <span class="pod-color">│ iptables:    │</span>                      │
+│  <span class="pod-color">│ OUT→:15001   │</span>      <span class="pod-color">│ OUT→:15001   │</span>      <span class="pod-color">│ OUT→:15001   │</span>                      │
+│  <span class="pod-color">│ IN ←:15008   │</span>      <span class="pod-color">│ IN ←:15008   │</span>      <span class="pod-color">│ IN ←:15008   │</span>                      │
+│  <span class="pod-color">└──────────────┘</span>      <span class="pod-color">└──────────────┘</span>      <span class="pod-color">└──────────────┘</span>                      │
+│                                                                                          │
+│  <span class="cni-color">┌────────────────┐</span>    <span class="kubelet-color">┌────────────────┐</span>                                              │
+│  <span class="cni-color">│  Istio CNI     │</span>    <span class="kubelet-color">│    Kubelet     │</span>                                              │
+│  <span class="cni-color">│  (ran at pod   │</span>    <span class="kubelet-color">│  (node agent)  │</span>                                              │
+│  <span class="cni-color">│   creation)    │</span>    <span class="kubelet-color">│                │</span>                                              │
+│  <span class="cni-color">└────────────────┘</span>    <span class="kubelet-color">└────────────────┘</span>                                              │
+│                                                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────┘
+
+                    │
+                    │ port 15008 (HBONE, mTLS)
+                    ▼
+            ═══ network ═══  →  other nodes' zTunnels
+    </div>
+</div>
+
+<!-- SECTION: TL;DR -->
+<div class="section">
+    <h2>TL;DR — The Bootstrapping Sequence</h2>
+    <div class="diagram" style="font-size: 0.9rem;">
+<strong>1.</strong> Namespace labeled <code>istio.io/dataplane-mode=ambient</code>         ← admin does this once
+<strong>2.</strong> Pod scheduled to node                                          ← kube-scheduler
+<strong>3.</strong> Kubelet creates network namespace                              ← pod sandbox
+<strong>4.</strong> Istio CNI installs iptables rules in pod's netns               ← traffic now redirected
+<strong>5.</strong> Istio CNI sends netns fd to zTunnel via unix socket            ← zTunnel is aware
+<strong>6.</strong> zTunnel requests cert from Istiod (if new identity)            ← mTLS keys ready
+<strong>7.</strong> Istiod pushes policy/config via xDS                            ← authz rules loaded
+<strong>8.</strong> App containers start                                           ← app boots
+<strong>9.</strong> First packet from app → captured → zTunnel → mTLS → remote    ← encrypted from first byte
+    </div>
+    <div class="key-point">
+        <strong>The guarantee:</strong> Because CNI runs before containers start (step 4 before step 8), there is <em>never</em> a window where the app can send unencrypted traffic. The redirection is in place before the app's first syscall.
+    </div>
+</div>
+
+</body>
+</html>

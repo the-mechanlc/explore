@@ -1,0 +1,735 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>xDS – How the Control Plane Talks to the Data Plane</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #0f1419;
+            color: #e1e8ed;
+            padding: 2rem;
+            line-height: 1.6;
+        }
+        h1 {
+            text-align: center;
+            font-size: 2rem;
+            margin-bottom: 0.5rem;
+            color: #fff;
+        }
+        .subtitle {
+            text-align: center;
+            color: #8899a6;
+            margin-bottom: 2rem;
+            font-size: 1.1rem;
+        }
+        .section {
+            max-width: 960px;
+            margin: 0 auto 2rem;
+            background: #192734;
+            border-radius: 12px;
+            padding: 1.5rem 2rem;
+            border: 1px solid #2a3f4f;
+        }
+        .section h2 {
+            color: #1da1f2;
+            margin-bottom: 1rem;
+            font-size: 1.3rem;
+        }
+        .section h3 {
+            color: #71c9f8;
+            margin: 1.2rem 0 0.5rem;
+        }
+        .diagram {
+            background: #0d1117;
+            border-radius: 8px;
+            padding: 1.5rem;
+            margin: 1rem 0;
+            overflow-x: auto;
+            font-family: 'Courier New', monospace;
+            font-size: 0.82rem;
+            line-height: 1.8;
+            white-space: pre;
+            color: #c9d1d9;
+        }
+        .key-point {
+            background: #1a2f3f;
+            border-left: 4px solid #1da1f2;
+            padding: 0.75rem 1rem;
+            margin: 0.75rem 0;
+            border-radius: 0 6px 6px 0;
+        }
+        .warning-point {
+            background: #2f2a1a;
+            border-left: 4px solid #f0883e;
+            padding: 0.75rem 1rem;
+            margin: 0.75rem 0;
+            border-radius: 0 6px 6px 0;
+        }
+        .flow-steps {
+            list-style: none;
+            counter-reset: step;
+        }
+        .flow-steps li {
+            counter-increment: step;
+            padding: 0.75rem 0 0.75rem 3rem;
+            position: relative;
+            border-left: 2px solid #2a3f4f;
+            margin-left: 1rem;
+        }
+        .flow-steps li:last-child { border-left-color: transparent; }
+        .flow-steps li::before {
+            content: counter(step);
+            position: absolute;
+            left: -0.85rem;
+            top: 0.7rem;
+            width: 1.7rem;
+            height: 1.7rem;
+            background: #1da1f2;
+            color: #fff;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: bold;
+            font-size: 0.8rem;
+        }
+        .flow-steps li strong { color: #1da1f2; }
+        code {
+            background: #0d1117;
+            padding: 0.15rem 0.4rem;
+            border-radius: 3px;
+            font-size: 0.85em;
+        }
+        .istiod-color { color: #56d364; }
+        .ztunnel-color { color: #d2a8ff; }
+        .envoy-color { color: #79c0ff; }
+        .kube-color { color: #f778ba; }
+        .xds-color { color: #ffa657; }
+        .arrow { color: #f0883e; }
+        .actors {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+            gap: 1rem;
+            margin: 1rem 0;
+        }
+        .actor-card {
+            background: #0d1117;
+            border-radius: 8px;
+            padding: 1rem;
+            border: 1px solid #2a3f4f;
+        }
+        .actor-card h4 { margin-bottom: 0.4rem; }
+        .actor-card p { font-size: 0.9rem; color: #8899a6; }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 1rem 0;
+            font-size: 0.9rem;
+        }
+        th, td {
+            text-align: left;
+            padding: 0.6rem 0.8rem;
+            border-bottom: 1px solid #2a3f4f;
+        }
+        th {
+            color: #1da1f2;
+            background: #0d1117;
+        }
+        td { color: #c9d1d9; }
+        .phase-label {
+            display: inline-block;
+            background: #1da1f2;
+            color: #fff;
+            padding: 0.2rem 0.6rem;
+            border-radius: 4px;
+            font-size: 0.8rem;
+            font-weight: bold;
+            margin-bottom: 0.5rem;
+        }
+        .phase-label.orange { background: #f0883e; }
+        .phase-label.green { background: #3fb950; }
+        .phase-label.purple { background: #8b5cf6; }
+    </style>
+</head>
+<body>
+
+<h1>xDS: The Control Plane Protocol</h1>
+<p class="subtitle">How Istiod tells zTunnel (and Envoy) what to do — without restarting anything</p>
+
+<!-- SECTION: The Problem xDS Solves -->
+<div class="section">
+    <h2>The Problem xDS Solves</h2>
+    <p>Imagine you have 500 pods across 50 nodes. A new service is deployed, a policy changes, or a pod dies. How do all the proxies learn about it?</p>
+
+    <div class="diagram">
+<strong>Without xDS (bad):</strong>
+
+  Admin changes policy → restart every proxy → connections drop → downtime
+
+<strong>With xDS (good):</strong>
+
+  Admin changes policy → Istiod computes new config → streams it to proxies → instant update, zero downtime
+    </div>
+
+    <div class="key-point">
+        <strong>xDS = "x Discovery Service"</strong> — a family of gRPC streaming APIs that let a control plane push configuration to data plane proxies in real-time. The "x" stands for various resource types (Cluster, Listener, Route, Endpoint, Secret, etc.).
+    </div>
+</div>
+
+<!-- SECTION: Not a Service -->
+<div class="section">
+    <h2>Wait — "Discovery Service" Sounds Like a Running Service?</h2>
+    <p><strong>It's not.</strong> xDS is a <em>protocol specification</em> — like HTTP or gRPC. It doesn't run. Something else (Istiod) implements it.</p>
+
+    <p>The confusing name is historical baggage:</p>
+    <div class="diagram">
+<strong>Envoy v1 (2016-era): They literally WERE separate services</strong>
+
+  Each resource type was a distinct REST endpoint you'd call:
+
+  CDS → GET /v2/discovery:clusters     ← actual HTTP service running somewhere
+  EDS → GET /v2/discovery:endpoints    ← another service
+  LDS → GET /v2/discovery:listeners    ← another service
+  RDS → GET /v2/discovery:routes       ← another service
+
+  So "Cluster Discovery Service" was literally a service you deployed.
+
+
+<strong>Envoy v2+ (today): They're just resource type names in ONE stream</strong>
+
+  Everything unified into a single gRPC stream (ADS):
+
+  ┌────────────────────────────────────────────────────────────┐
+  │  One gRPC stream (ADS = Aggregated Discovery Service)      │
+  │                                                            │
+  │   ├── Cluster resources    (still called "CDS" by habit)   │
+  │   ├── Endpoint resources   (still called "EDS" by habit)   │
+  │   ├── Listener resources   (still called "LDS" by habit)   │
+  │   ├── Route resources      (still called "RDS" by habit)   │
+  │   └── Secret resources     (still called "SDS" by habit)   │
+  │                                                            │
+  └────────────────────────────────────────────────────────────┘
+
+  "CDS" is no longer a service. It's just the name for cluster-type resources.
+    </div>
+
+    <h3>Analogy</h3>
+    <div class="key-point">
+        Think of <strong>REST</strong>. "REST" isn't a service — it's a pattern. Your app <em>implements</em> REST. Same thing: Istiod <em>implements</em> xDS. The "x" is just a wildcard meaning "any of {C, E, L, R, S}DS."
+    </div>
+
+    <h3>Precise terminology</h3>
+    <table>
+        <tr>
+            <th>Term</th>
+            <th>What It Actually Is</th>
+            <th>Analogy</th>
+        </tr>
+        <tr>
+            <td><strong>xDS</strong></td>
+            <td>The protocol spec</td>
+            <td>Like "HTTP" or "gRPC"</td>
+        </tr>
+        <tr>
+            <td><strong>ADS</strong></td>
+            <td>The single gRPC stream carrying all resource types</td>
+            <td>Like a multiplexed HTTP/2 connection</td>
+        </tr>
+        <tr>
+            <td><strong>Istiod</strong></td>
+            <td>The actual running service that <em>implements</em> xDS</td>
+            <td>Like Nginx implements HTTP</td>
+        </tr>
+        <tr>
+            <td><strong>CDS, EDS, LDS...</strong></td>
+            <td>Just resource type names within that one stream</td>
+            <td>Like JSON, XML are content types within HTTP</td>
+        </tr>
+    </table>
+
+    <div class="warning-point">
+        <strong>One sentence:</strong> xDS is the <em>language</em> Istiod speaks to zTunnel — not a thing that runs.
+    </div>
+</div>
+
+<!-- SECTION: The Resource Types -->
+<div class="section">
+    <h2>The Resource Types (What the Old Names Refer To)</h2>
+    <p>Each "xDS" name now just means a category of configuration resource:</p>
+
+    <table>
+        <tr>
+            <th>Abbreviation</th>
+            <th>Full Name</th>
+            <th>What It Configures</th>
+            <th>Real-World Analogy</th>
+        </tr>
+        <tr>
+            <td><strong>LDS</strong></td>
+            <td>Listener Discovery Service</td>
+            <td>What ports/protocols to listen on</td>
+            <td>"Listen for HTTP on port 8080"</td>
+        </tr>
+        <tr>
+            <td><strong>RDS</strong></td>
+            <td>Route Discovery Service</td>
+            <td>How to route requests (path → cluster)</td>
+            <td>"/api/* goes to backend cluster"</td>
+        </tr>
+        <tr>
+            <td><strong>CDS</strong></td>
+            <td>Cluster Discovery Service</td>
+            <td>Groups of endpoints (logical services)</td>
+            <td>"backend-v2 = these 5 pods"</td>
+        </tr>
+        <tr>
+            <td><strong>EDS</strong></td>
+            <td>Endpoint Discovery Service</td>
+            <td>Actual IP:port of healthy pods</td>
+            <td>"10.244.1.5:8080, 10.244.2.3:8080"</td>
+        </tr>
+        <tr>
+            <td><strong>SDS</strong></td>
+            <td>Secret Discovery Service</td>
+            <td>TLS certificates and keys</td>
+            <td>"Here's your mTLS cert"</td>
+        </tr>
+    </table>
+
+    <div class="key-point">
+        <strong>For zTunnel specifically:</strong> zTunnel primarily uses a simplified subset — it cares about workload addresses (who is where), authorization policies (who can talk to whom), and secrets (certs). It doesn't need full L7 routing since it operates at L4.
+    </div>
+</div>
+
+<!-- SECTION: How It Works -->
+<div class="section">
+    <h2>How xDS Works: The Push Model</h2>
+
+    <h3>It's a long-lived gRPC stream, not polling</h3>
+    <div class="diagram">
+<span class="ztunnel-color">zTunnel</span>                                              <span class="istiod-color">Istiod</span>
+    │                                                      │
+    │── gRPC stream: DiscoveryRequest ────────────────────▶│
+    │   "I am ztunnel-node-a,                              │
+    │    subscribed to: Workload, Authorization, Secret"   │
+    │                                                      │
+    │◀── DiscoveryResponse (initial snapshot) ─────────────│
+    │    { all workloads, all policies, all certs }        │
+    │                                                      │
+    │── ACK ──────────────────────────────────────────────▶│
+    │   "got it, version 1"                                │
+    │                                                      │
+    │         ... time passes, something changes ...       │
+    │                                                      │
+    │◀── DiscoveryResponse (incremental) ──────────────────│
+    │    { only the changed resources }                    │
+    │                                                      │
+    │── ACK ──────────────────────────────────────────────▶│
+    │   "got it, version 2"                                │
+    │                                                      │
+    │         ... pod dies ...                              │
+    │                                                      │
+    │◀── DiscoveryResponse (incremental) ──────────────────│
+    │    { remove endpoint 10.244.1.5 }                    │
+    │                                                      │
+    │── ACK ──────────────────────────────────────────────▶│
+    │                                                      │
+    │         ... connection stays open forever ...         │
+    │                                                      │
+    </div>
+
+    <div class="key-point">
+        <strong>Key properties:</strong><br>
+        - <strong>Server-push:</strong> Istiod pushes when things change — zTunnel doesn't poll<br>
+        - <strong>Versioned:</strong> Every response has a version — proxies ACK/NACK to confirm receipt<br>
+        - <strong>Incremental:</strong> After the initial full snapshot, only deltas are sent<br>
+        - <strong>Long-lived:</strong> The gRPC stream stays open for the lifetime of the proxy
+    </div>
+</div>
+
+<!-- SECTION: What Triggers a Push -->
+<div class="section">
+    <h2>What Triggers an xDS Push?</h2>
+    <p>Istiod watches Kubernetes and reacts to changes. Here's what causes it to push new config to zTunnel:</p>
+
+    <div class="diagram">
+<span class="kube-color">Kubernetes Event</span>                    <span class="istiod-color">Istiod Computes</span>                 <span class="ztunnel-color">zTunnel Receives</span>
+─────────────────────────────────────────────────────────────────────────────────────────────
+
+New pod becomes Ready         →   New endpoint added            →   "route traffic to 10.244.1.5"
+Pod terminated                →   Endpoint removed              →   "stop sending to 10.244.1.5"
+New Service created           →   New cluster + endpoints       →   "new destination available"
+AuthorizationPolicy applied   →   Policy compiled to rules      →   "deny traffic from ns=dev"
+PeerAuthentication changed    →   mTLS mode updated             →   "require mTLS for this svc"
+ServiceEntry added            →   External service registered   →   "mesh-external host allowed"
+Pod scaling (HPA)             →   Endpoints updated             →   "5 backends → 20 backends"
+Namespace labeled ambient     →   Workloads added to mesh       →   "manage these new pods"
+    </div>
+
+    <h3>The Istiod event pipeline</h3>
+    <div class="diagram">
+┌──────────────┐     ┌──────────────┐     ┌──────────────┐     ┌──────────────┐
+│  Kube API    │     │   Istiod     │     │   Istiod     │     │   Istiod     │
+│  Watch       │────▶│   Config     │────▶│   xDS        │────▶│   gRPC       │
+│  Events      │     │   Processing │     │   Generator  │     │   Push       │
+└──────────────┘     └──────────────┘     └──────────────┘     └──────────────┘
+                                                                       │
+  Pod created          Combine:             Build proto               Push to
+  Service changed      - Kube objects       messages for              all affected
+  Policy applied       - Istio CRDs         each subscriber           proxies
+                       - Mesh config
+    </div>
+</div>
+
+<!-- SECTION: xDS for zTunnel vs Envoy -->
+<div class="section">
+    <h2>xDS for zTunnel vs Envoy Sidecar</h2>
+    <p>zTunnel and Envoy sidecars both consume xDS, but they need very different things:</p>
+
+    <table>
+        <tr>
+            <th>Aspect</th>
+            <th>Envoy Sidecar (L7)</th>
+            <th>zTunnel (L4)</th>
+        </tr>
+        <tr>
+            <td>Operates at</td>
+            <td>Layer 7 (HTTP, gRPC, headers)</td>
+            <td>Layer 4 (TCP connections)</td>
+        </tr>
+        <tr>
+            <td>Needs routing rules?</td>
+            <td>Yes — path matching, header routing, retries</td>
+            <td>No — just "where is this IP?"</td>
+        </tr>
+        <tr>
+            <td>Needs endpoint IPs?</td>
+            <td>Yes — for load balancing</td>
+            <td>Yes — to establish HBONE tunnels</td>
+        </tr>
+        <tr>
+            <td>Needs authorization policies?</td>
+            <td>L7 policies (method, path, headers)</td>
+            <td>L4 policies (source/dest identity, port)</td>
+        </tr>
+        <tr>
+            <td>Needs certs?</td>
+            <td>One cert (its own pod's identity)</td>
+            <td>Many certs (all pods on the node)</td>
+        </tr>
+        <tr>
+            <td>xDS resource types</td>
+            <td>LDS, RDS, CDS, EDS, SDS</td>
+            <td>Workload, Authorization, Secret (simplified)</td>
+        </tr>
+        <tr>
+            <td>Config size</td>
+            <td>Large (full mesh topology per sidecar)</td>
+            <td>Smaller (only L4-relevant data)</td>
+        </tr>
+    </table>
+
+    <div class="key-point">
+        <strong>Why this matters:</strong> In sidecar mode, every pod's Envoy gets the entire mesh routing table — at scale this causes memory bloat and slow push times. zTunnel is simpler: one per node, only L4 config. This is a major reason ambient mesh scales better.
+    </div>
+</div>
+
+<!-- SECTION: What zTunnel Receives -->
+<div class="section">
+    <h2>What Exactly Does zTunnel Receive via xDS?</h2>
+
+    <h3>1. Workload Entries (who is where)</h3>
+    <div class="diagram">
+// "Here are the workloads you might need to reach or serve"
+{
+  "workloads": [
+    {
+      "uid": "cluster1//v1/Pod/default/payment-abc123",
+      "name": "payment-abc123",
+      "namespace": "default",
+      "service_account": "payment-svc",
+      "node": "node-a",
+      "addresses": ["10.244.1.5"],
+      "waypoint": null,                    // no L7 processing needed
+      "protocol": "HBONE",                 // reach via HBONE tunnel
+      "trust_domain": "cluster.local"
+    },
+    {
+      "uid": "cluster1//v1/Pod/default/frontend-xyz789",
+      "name": "frontend-xyz789",
+      "namespace": "default",
+      "service_account": "frontend-svc",
+      "node": "node-b",
+      "addresses": ["10.244.2.3"],
+      "protocol": "HBONE",
+      "trust_domain": "cluster.local"
+    }
+  ]
+}
+    </div>
+    <div class="key-point">
+        zTunnel uses this to answer: "When my local pod tries to connect to 10.244.2.3, what node do I HBONE-tunnel to? What identity should I expect on the other end?"
+    </div>
+
+    <h3>2. Authorization Policies (who can talk to whom)</h3>
+    <div class="diagram">
+// "Only allow traffic matching these rules"
+{
+  "authorization": {
+    "name": "payment-policy",
+    "namespace": "default",
+    "scope": "WORKLOAD_SELECTOR",
+    "action": "ALLOW",
+    "rules": [
+      {
+        "from": {
+          "principals": ["spiffe://cluster.local/ns/default/sa/frontend-svc"]
+        },
+        "to": {
+          "ports": [8080]
+        }
+      }
+    ]
+  }
+}
+
+// Translation: "Only frontend-svc can connect to payment pods on port 8080.
+//               Deny everything else."
+    </div>
+    <div class="key-point">
+        zTunnel enforces this at connection time: after the mTLS handshake reveals the caller's SPIFFE identity, zTunnel checks it against these rules before forwarding any bytes.
+    </div>
+
+    <h3>3. Secrets (certificates and keys)</h3>
+    <div class="diagram">
+// "Here are the certs for the identities on your node"
+{
+  "secret": {
+    "name": "spiffe://cluster.local/ns/default/sa/payment-svc",
+    "tls_certificate": {
+      "certificate_chain": "-----BEGIN CERTIFICATE-----\nMIIC...(signed by mesh CA)...\n-----END CERTIFICATE-----",
+      "private_key": "-----BEGIN EC PRIVATE KEY-----\nMHQ...\n-----END EC PRIVATE KEY-----"
+    },
+    "validity": {
+      "not_before": "2026-05-20T00:00:00Z",
+      "not_after":  "2026-05-21T00:00:00Z"    // 24h TTL
+    }
+  }
+}
+    </div>
+    <div class="key-point">
+        Note: In practice, zTunnel generates the private key locally and only receives the signed certificate back. The key never leaves the node. Shown together here for illustration.
+    </div>
+</div>
+
+<!-- SECTION: The ACK/NACK Protocol -->
+<div class="section">
+    <h2>ACK/NACK: How Errors Are Handled</h2>
+    <p>xDS has a built-in mechanism for proxies to accept or reject config:</p>
+
+    <div class="diagram">
+<span class="istiod-color">Istiod</span>                                              <span class="ztunnel-color">zTunnel</span>
+    │                                                      │
+    │── push config v5 ───────────────────────────────────▶│
+    │                                                      │── try to apply...
+    │                                                      │   ✓ success
+    │◀── ACK (v5) ─────────────────────────────────────────│
+    │   "applied successfully"                             │
+    │                                                      │
+    │── push config v6 (has a bad policy) ────────────────▶│
+    │                                                      │── try to apply...
+    │                                                      │   ✗ invalid!
+    │◀── NACK (v6, error: "unknown action type") ──────────│
+    │   "rejected, still on v5"                            │
+    │                                                      │
+    │   Istiod logs the error.                             │   zTunnel keeps using v5.
+    │   Operator fixes the policy.                         │   Traffic is unaffected.
+    │                                                      │
+    │── push config v7 (fixed) ───────────────────────────▶│
+    │                                                      │── try to apply...
+    │                                                      │   ✓ success
+    │◀── ACK (v7) ─────────────────────────────────────────│
+    │                                                      │
+    </div>
+
+    <div class="key-point">
+        <strong>Safety property:</strong> A bad config push never breaks a working proxy. The proxy NACKs and continues serving with the last known good config. This is critical — a typo in an AuthorizationPolicy shouldn't crash your mesh.
+    </div>
+</div>
+
+<!-- SECTION: Connection Lifecycle -->
+<div class="section">
+    <h2>xDS Connection Lifecycle</h2>
+
+    <ol class="flow-steps">
+        <li>
+            <strong>zTunnel boots</strong> — Starts on the node as a DaemonSet. Opens a gRPC connection to Istiod (discovered via DNS: <code>istiod.istio-system.svc:15012</code>).
+        </li>
+        <li>
+            <strong>Authentication</strong> — zTunnel presents its own certificate to Istiod. Istiod verifies it. The xDS stream itself is mTLS-protected (control plane security).
+        </li>
+        <li>
+            <strong>Subscription</strong> — zTunnel sends a DiscoveryRequest subscribing to resource types it needs: workloads on its node, authorization policies, secrets for local identities.
+        </li>
+        <li>
+            <strong>Initial sync</strong> — Istiod sends a full snapshot of all relevant resources. zTunnel builds its internal routing table, policy cache, and cert store.
+        </li>
+        <li>
+            <strong>Steady state</strong> — Stream stays open. Istiod pushes deltas whenever something changes. zTunnel ACKs or NACKs each update.
+        </li>
+        <li>
+            <strong>Reconnection</strong> — If the stream drops (network blip, Istiod restart), zTunnel reconnects and re-subscribes. It sends its last known version so Istiod can send only the diff.
+        </li>
+    </ol>
+
+    <div class="warning-point">
+        <strong>What happens if Istiod is down?</strong> zTunnel continues to serve traffic using its cached config. It retries the connection with exponential backoff. Existing traffic is completely unaffected — only <em>new</em> configuration (new pods, policy changes) won't be reflected until Istiod recovers.
+    </div>
+</div>
+
+<!-- SECTION: Real Example -->
+<div class="section">
+    <h2>Real Scenario: New Pod Scales Up</h2>
+    <p>Let's trace what happens when an HPA scales <code>payment-svc</code> from 3 to 4 replicas:</p>
+
+    <div class="diagram">
+<span class="kube-color">Kube API</span>          <span class="istiod-color">Istiod</span>               <span class="ztunnel-color">zTunnel (node-a)</span>      <span class="ztunnel-color">zTunnel (node-b)</span>      <span class="ztunnel-color">zTunnel (node-c)</span>
+    │                 │                       │                     │                     │
+    │─ Pod Created ──▶│                       │                     │                     │
+    │  payment-def456 │                       │                     │                     │
+    │  node: node-c   │                       │                     │                     │
+    │  ip: 10.244.3.7 │                       │                     │                     │
+    │                 │                       │                     │                     │
+    │                 │─ compute: new         │                     │                     │
+    │                 │  workload entry       │                     │                     │
+    │                 │                       │                     │                     │
+    │                 │── xDS push ──────────▶│                     │                     │
+    │                 │   "add workload       │                     │                     │
+    │                 │    10.244.3.7 =       │                     │                     │
+    │                 │    payment-svc        │                     │                     │
+    │                 │    on node-c"         │                     │                     │
+    │                 │                       │                     │                     │
+    │                 │── xDS push ──────────────────────────────────▶│                     │
+    │                 │   (same update)       │                     │                     │
+    │                 │                       │                     │                     │
+    │                 │── xDS push ──────────────────────────────────────────────────────▶│
+    │                 │   (same update +      │                     │                     │
+    │                 │    "this pod is on    │                     │                     │
+    │                 │     YOUR node, here's │                     │                     │
+    │                 │     the cert")        │                     │                     │
+    │                 │                       │                     │                     │
+    │                 │◀── ACK ──────────────│                     │                     │
+    │                 │◀── ACK ──────────────────────────────────────│                     │
+    │                 │◀── ACK ──────────────────────────────────────────────────────────│
+    │                 │                       │                     │                     │
+    │                 │                       │                     │                     │
+    │                 │            Now all zTunnels know 10.244.3.7 exists               │
+    │                 │            and can route/accept traffic to/from it               │
+    │                 │                       │                     │                     │
+    </div>
+
+    <div class="key-point">
+        <strong>Notice:</strong> All zTunnels in the cluster get the workload update (they might need to reach it), but only the zTunnel on node-c gets the <em>secret</em> (cert) for the new pod's identity — because only node-c's zTunnel will handle that pod's traffic.
+    </div>
+</div>
+
+<!-- SECTION: xDS vs alternatives -->
+<div class="section">
+    <h2>Why xDS Instead of Other Approaches?</h2>
+
+    <table>
+        <tr>
+            <th>Approach</th>
+            <th>How It Works</th>
+            <th>Why Not</th>
+        </tr>
+        <tr>
+            <td>Config files + restart</td>
+            <td>Write nginx.conf, restart proxy</td>
+            <td>Drops connections, slow, error-prone at scale</td>
+        </tr>
+        <tr>
+            <td>Polling API</td>
+            <td>Proxy polls control plane every N seconds</td>
+            <td>Stale data between polls, wasted bandwidth, doesn't scale</td>
+        </tr>
+        <tr>
+            <td>Shared database</td>
+            <td>Proxies read from etcd/consul directly</td>
+            <td>No computed/aggregated view, tight coupling, thundering herd</td>
+        </tr>
+        <tr>
+            <td><strong>xDS (streaming)</strong></td>
+            <td><strong>Control plane pushes changes instantly via gRPC</strong></td>
+            <td><strong>Winner: real-time, incremental, safe (ACK/NACK), scalable</strong></td>
+        </tr>
+    </table>
+
+    <div class="key-point">
+        <strong>xDS originated in Envoy</strong> — it was designed by the Envoy proxy team at Lyft and became the de facto standard for service mesh control planes. Istio, Consul Connect, Kuma, and others all speak xDS.
+    </div>
+</div>
+
+<!-- SECTION: Debugging -->
+<div class="section">
+    <h2>Debugging xDS</h2>
+    <p>When things go wrong, here's how to inspect what xDS is doing:</p>
+
+    <div class="diagram">
+# See what config zTunnel has received:
+kubectl exec -n istio-system ztunnel-xxxxx -- curl localhost:15000/config_dump
+
+# Check xDS connection status:
+istioctl proxy-status
+
+# Output shows:
+# NAME                 CDS    LDS    EDS    RDS    ECDS   ISTIOD
+# ztunnel-node-a       SYNCED SYNCED SYNCED -      -      istiod-abc123
+# ztunnel-node-b       SYNCED SYNCED SYNCED -      -      istiod-abc123
+# ztunnel-node-c       STALE  SYNCED SYNCED -      -      istiod-abc123  ← problem!
+
+# See what Istiod would push to a specific proxy:
+istioctl proxy-config all ztunnel-xxxxx.istio-system
+
+# Check if a NACK happened (Istiod logs):
+kubectl logs -n istio-system deploy/istiod | grep -i nack
+    </div>
+
+    <div class="warning-point">
+        <strong>Common issue:</strong> If <code>proxy-status</code> shows "STALE", it means Istiod pushed a config that the proxy hasn't ACK'd yet. This could mean the proxy is overloaded, the config is invalid (NACK), or the gRPC stream is broken.
+    </div>
+</div>
+
+<!-- SECTION: TL;DR -->
+<div class="section">
+    <h2>TL;DR</h2>
+    <div class="diagram" style="font-size: 0.9rem;">
+<strong>xDS is:</strong>  A gRPC streaming protocol for pushing proxy configuration in real-time.
+
+<strong>Who speaks it:</strong>
+  - Server: Istiod (control plane)
+  - Clients: zTunnel, Envoy sidecars, waypoint proxies
+
+<strong>What it pushes to zTunnel:</strong>
+  1. Workloads  — "10.244.1.5 is payment-svc on node-c"
+  2. Policies   — "only frontend-svc can call payment-svc on port 8080"
+  3. Secrets    — "here's the signed cert for payment-svc's identity"
+
+<strong>Key behaviors:</strong>
+  - Server-push (not polling)
+  - Incremental (only deltas after initial sync)
+  - Versioned with ACK/NACK (bad config never breaks a working proxy)
+  - Long-lived gRPC stream (stays open forever)
+  - Resilient (proxy uses cached config if control plane is down)
+
+<strong>Mental model:</strong>
+  Istiod is the brain. xDS is the nervous system. zTunnel is the muscle.
+  The brain decides, the nervous system carries the signal, the muscle acts.
+    </div>
+</div>
+
+</body>
+</html>

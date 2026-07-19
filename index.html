@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Explore — Explainers</title>
+    <style>
+        :root {
+            --bg: #0f1419;
+            --card: #192734;
+            --border: #22303c;
+            --text: #e1e8ed;
+            --muted: #8899a6;
+            --accent: #1da1f2;
+            --accent-soft: #71c9f8;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            line-height: 1.6;
+        }
+        .wrap {
+            max-width: 820px;
+            margin: 0 auto;
+            padding: 64px 24px 96px;
+        }
+        header { margin-bottom: 48px; }
+        h1 {
+            font-size: 2.4rem;
+            margin: 0 0 12px;
+            color: #fff;
+        }
+        .lede {
+            color: var(--muted);
+            font-size: 1.05rem;
+            margin: 0;
+        }
+        .grid {
+            display: grid;
+            gap: 16px;
+        }
+        a.card {
+            display: block;
+            text-decoration: none;
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 20px 22px;
+            color: var(--text);
+            transition: border-color .15s ease, transform .15s ease;
+        }
+        a.card:hover {
+            border-color: var(--accent);
+            transform: translateY(-2px);
+        }
+        .card h2 {
+            margin: 0 0 6px;
+            font-size: 1.15rem;
+            color: var(--accent-soft);
+        }
+        .card p {
+            margin: 0;
+            color: var(--muted);
+            font-size: .95rem;
+        }
+        .card .arrow { float: right; color: var(--accent); }
+        footer {
+            margin-top: 64px;
+            color: var(--muted);
+            font-size: .85rem;
+            border-top: 1px solid var(--border);
+            padding-top: 20px;
+        }
+        footer a { color: var(--accent-soft); }
+    </style>
+</head>
+<body>
+    <div class="wrap">
+        <header>
+            <h1>Explainers</h1>
+            <p class="lede">Visual walkthroughs of Istio ambient mesh internals.</p>
+        </header>
+
+        <div class="grid">
+            <a class="card" href="explainers/ztunnel-pod-integration.html">
+                <span class="arrow">→</span>
+                <h2>Pod + zTunnel Integration</h2>
+                <p>How pods and the zTunnel node proxy find each other.</p>
+            </a>
+            <a class="card" href="explainers/waypoint-proxy-explainer.html">
+                <span class="arrow">→</span>
+                <h2>Waypoint Proxy</h2>
+                <p>L7 processing in ambient mesh.</p>
+            </a>
+            <a class="card" href="explainers/xds-explainer.html">
+                <span class="arrow">→</span>
+                <h2>xDS: The Control Plane Protocol</h2>
+                <p>How the control plane talks to the data plane.</p>
+            </a>
+        </div>
+
+        <footer>
+            Served via GitHub Pages. Add a new explainer by dropping an
+            <code>.html</code> file into <code>explainers/</code> and linking it above.
+        </footer>
+    </div>
+</body>
+</html>

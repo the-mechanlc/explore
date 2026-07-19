@@ -1,0 +1,832 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Waypoint Proxy – L7 Processing in Ambient Mesh</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #0f1419;
+            color: #e1e8ed;
+            padding: 2rem;
+            line-height: 1.6;
+        }
+        h1 {
+            text-align: center;
+            font-size: 2rem;
+            margin-bottom: 0.5rem;
+            color: #fff;
+        }
+        .subtitle {
+            text-align: center;
+            color: #8899a6;
+            margin-bottom: 2rem;
+            font-size: 1.1rem;
+        }
+        .section {
+            max-width: 960px;
+            margin: 0 auto 2rem;
+            background: #192734;
+            border-radius: 12px;
+            padding: 1.5rem 2rem;
+            border: 1px solid #2a3f4f;
+        }
+        .section h2 {
+            color: #1da1f2;
+            margin-bottom: 1rem;
+            font-size: 1.3rem;
+        }
+        .section h3 {
+            color: #71c9f8;
+            margin: 1.2rem 0 0.5rem;
+        }
+        .diagram {
+            background: #0d1117;
+            border-radius: 8px;
+            padding: 1.5rem;
+            margin: 1rem 0;
+            overflow-x: auto;
+            font-family: 'Courier New', monospace;
+            font-size: 0.82rem;
+            line-height: 1.8;
+            white-space: pre;
+            color: #c9d1d9;
+        }
+        .key-point {
+            background: #1a2f3f;
+            border-left: 4px solid #1da1f2;
+            padding: 0.75rem 1rem;
+            margin: 0.75rem 0;
+            border-radius: 0 6px 6px 0;
+        }
+        .warning-point {
+            background: #2f2a1a;
+            border-left: 4px solid #f0883e;
+            padding: 0.75rem 1rem;
+            margin: 0.75rem 0;
+            border-radius: 0 6px 6px 0;
+        }
+        .flow-steps {
+            list-style: none;
+            counter-reset: step;
+        }
+        .flow-steps li {
+            counter-increment: step;
+            padding: 0.75rem 0 0.75rem 3rem;
+            position: relative;
+            border-left: 2px solid #2a3f4f;
+            margin-left: 1rem;
+        }
+        .flow-steps li:last-child { border-left-color: transparent; }
+        .flow-steps li::before {
+            content: counter(step);
+            position: absolute;
+            left: -0.85rem;
+            top: 0.7rem;
+            width: 1.7rem;
+            height: 1.7rem;
+            background: #1da1f2;
+            color: #fff;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: bold;
+            font-size: 0.8rem;
+        }
+        .flow-steps li strong { color: #1da1f2; }
+        code {
+            background: #0d1117;
+            padding: 0.15rem 0.4rem;
+            border-radius: 3px;
+            font-size: 0.85em;
+        }
+        .ztunnel-color { color: #d2a8ff; }
+        .waypoint-color { color: #ffa657; }
+        .istiod-color { color: #56d364; }
+        .pod-color { color: #79c0ff; }
+        .sidecar-color { color: #f778ba; }
+        .arrow { color: #f0883e; }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 1rem 0;
+            font-size: 0.9rem;
+        }
+        th, td {
+            text-align: left;
+            padding: 0.6rem 0.8rem;
+            border-bottom: 1px solid #2a3f4f;
+        }
+        th { color: #1da1f2; background: #0d1117; }
+        td { color: #c9d1d9; }
+        .comparison {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 1rem;
+            margin: 1rem 0;
+        }
+        .comparison > div {
+            background: #0d1117;
+            padding: 1rem;
+            border-radius: 8px;
+        }
+        .comparison h4 { margin-bottom: 0.5rem; }
+    </style>
+</head>
+<body>
+
+<h1>Waypoint Proxy</h1>
+<p class="subtitle">The optional L7 processing layer in Istio's ambient mesh — deployed only where you need it</p>
+
+<!-- SECTION: Why Waypoint Exists -->
+<div class="section">
+    <h2>The Problem: zTunnel Only Does L4</h2>
+    <p>zTunnel is powerful but intentionally limited — it operates at Layer 4 (TCP connections). It can answer:</p>
+    <div class="diagram">
+<strong>What zTunnel CAN do (L4):</strong>
+
+  ✓ "Is this connection from service-account/frontend to service-account/backend allowed?"
+  ✓ "Encrypt all bytes between these two pods"
+  ✓ "This identity can connect to this port"
+
+<strong>What zTunnel CANNOT do (needs L7):</strong>
+
+  ✗ "Only allow GET /api/orders, block DELETE /api/orders"        ← needs HTTP parsing
+  ✗ "Route 10% of traffic to v2 based on header x-canary"       ← needs header inspection
+  ✗ "Retry failed requests with 503 status"                      ← needs response parsing
+  ✗ "Add rate limiting at 100 req/sec per user"                  ← needs request counting
+  ✗ "Apply fault injection to test resilience"                   ← needs L7 interception
+  ✗ "Collect request-level metrics (latency, status codes)"      ← needs HTTP awareness
+    </div>
+
+    <div class="key-point">
+        <strong>The design choice:</strong> Rather than making zTunnel do everything (which would make it heavy and complex, defeating the purpose of ambient mesh), Istio introduces the <strong>Waypoint proxy</strong> — a separate Envoy-based pod that handles L7 processing <em>only for traffic that needs it</em>.
+    </div>
+</div>
+
+<!-- SECTION: What Is a Waypoint -->
+<div class="section">
+    <h2>What Is a Waypoint Proxy?</h2>
+
+    <div class="comparison">
+        <div>
+            <h4 class="sidecar-color">Old model: Sidecar (Envoy per pod)</h4>
+            <p>Every pod gets its own Envoy sidecar. Even pods that only need L4 pay the cost of a full L7 proxy.</p>
+            <p style="margin-top:0.5rem; color:#8899a6;">500 pods = 500 Envoy sidecars = 500x memory + CPU overhead</p>
+        </div>
+        <div>
+            <h4 class="waypoint-color">New model: Waypoint (shared Envoy per service/namespace)</h4>
+            <p>Only deploy L7 processing where you actually need it. One Waypoint can serve all pods in a namespace or a specific service.</p>
+            <p style="margin-top:0.5rem; color:#8899a6;">500 pods, 3 need L7 = 1 Waypoint (not 500 sidecars)</p>
+        </div>
+    </div>
+
+    <div class="diagram">
+<strong>Waypoint is:</strong>
+
+  - A standalone Envoy proxy pod (not a sidecar — not injected into your pods)
+  - Deployed per-namespace or per-service (you choose the scope)
+  - Handles L7 concerns: HTTP routing, retries, header policies, rate limits, observability
+  - Receives traffic FROM zTunnel (via HBONE), processes it, then sends it to the destination
+  - Managed by Istiod (gets its config via xDS, just like everything else)
+  - Scales independently (HPA, multiple replicas)
+    </div>
+</div>
+
+<!-- SECTION: Where It Sits -->
+<div class="section">
+    <h2>Where the Waypoint Sits in the Traffic Path</h2>
+
+    <h3>Without Waypoint (L4 only — most traffic)</h3>
+    <div class="diagram">
+<span class="pod-color">Client Pod</span>        <span class="ztunnel-color">zTunnel (src)</span>              <span class="ztunnel-color">zTunnel (dst)</span>        <span class="pod-color">Server Pod</span>
+┌──────────┐      ┌──────────────┐            ┌──────────────┐      ┌──────────┐
+│          │─────▶│              │═══mTLS════▶│              │─────▶│          │
+│  Client  │      │   Node A     │            │   Node B     │      │  Server  │
+│          │◀─────│              │◀═══════════│              │◀─────│          │
+└──────────┘      └──────────────┘            └──────────────┘      └──────────┘
+
+  3 TCP connections.  zTunnel handles mTLS + L4 authz.  No L7 inspection.
+    </div>
+
+    <h3>With Waypoint (L7 needed — opt-in per service)</h3>
+    <div class="diagram">
+<span class="pod-color">Client</span>      <span class="ztunnel-color">zTunnel(src)</span>       <span class="waypoint-color">Waypoint</span>         <span class="ztunnel-color">zTunnel(dst)</span>      <span class="pod-color">Server</span>
+┌──────┐    ┌──────────┐    ┌──────────────┐    ┌──────────┐    ┌──────┐
+│      │───▶│          │══▶│  L7 Envoy    │══▶│          │───▶│      │
+│      │    │  Node A  │    │              │    │  Node B  │    │      │
+│      │◀───│          │◀══│  - routing   │◀══│          │◀───│      │
+└──────┘    └──────────┘    │  - retries   │    └──────────┘    └──────┘
+                            │  - headers   │
+                            │  - authz L7  │
+                            │  - metrics   │
+                            └──────────────┘
+
+  5 TCP connections now!  Waypoint adds L7 processing in the middle.
+    </div>
+
+    <div class="key-point">
+        <strong>The Waypoint is on the DESTINATION side.</strong> It's associated with the service being called, not the caller. This means the service owner controls their own L7 policies — the caller doesn't need to know or care that a Waypoint exists.
+    </div>
+</div>
+
+<!-- SECTION: TCP Connection Count -->
+<div class="section">
+    <h2>How Many TCP Connections Now? (5!)</h2>
+    <p>Adding a Waypoint introduces 2 more TCP connections:</p>
+
+    <div class="diagram">
+  <span class="pod-color">TCP #1</span>         <span class="ztunnel-color">TCP #2</span>              <span class="waypoint-color">TCP #3</span>              <span class="ztunnel-color">TCP #4</span>         <span class="pod-color">TCP #5</span>
+  plain         mTLS (HBONE)         mTLS (HBONE)         mTLS (HBONE)    plain
+
+Client ──▶ zTunnel(src) ══▶ Waypoint ══▶ zTunnel(dst) ══▶ ... ──▶ Server
+                  │                │                │
+                  │                │                │
+           src encrypts      Waypoint          dst zTunnel
+           & sends to        decrypts,         delivers to
+           Waypoint          inspects L7,      server pod
+           (not dst!)        re-encrypts &
+                             sends to dst
+    </div>
+
+    <table>
+        <tr>
+            <th>Connection</th>
+            <th>From → To</th>
+            <th>Encrypted?</th>
+            <th>Purpose</th>
+        </tr>
+        <tr>
+            <td><strong>TCP #1</strong></td>
+            <td>Client app → zTunnel (src node)</td>
+            <td>No (local)</td>
+            <td>App's original connection, redirected</td>
+        </tr>
+        <tr>
+            <td><strong>TCP #2</strong></td>
+            <td>zTunnel (src) → Waypoint</td>
+            <td>Yes (mTLS HBONE)</td>
+            <td>Carries traffic to L7 processing</td>
+        </tr>
+        <tr>
+            <td><strong>TCP #3</strong></td>
+            <td>Waypoint → zTunnel (dst)</td>
+            <td>Yes (mTLS HBONE)</td>
+            <td>Post-processing, forwarded to destination</td>
+        </tr>
+        <tr>
+            <td><strong>TCP #4</strong></td>
+            <td>zTunnel (dst) → Server pod</td>
+            <td>No (local)</td>
+            <td>Final delivery to server app</td>
+        </tr>
+    </table>
+
+    <div class="warning-point">
+        <strong>Wait, that's 4 not 5?</strong> Correct — I count the Waypoint's internal processing as one logical hop. If the Waypoint is on a different node from the destination, TCP #3 crosses the network. If same node, it's still a separate TCP connection but local. The total is 4 TCP connections in the simplest case, up to 5 if you count the Waypoint pod's own internal loopback.
+    </div>
+
+    <div class="key-point">
+        <strong>Key insight:</strong> The source zTunnel knows the destination has a Waypoint (learned via xDS). So instead of sending traffic directly to the destination zTunnel, it sends it to the Waypoint first. The Waypoint then sends it onward. zTunnel makes this routing decision transparently — neither the client nor server app knows.
+    </div>
+</div>
+
+<!-- SECTION: How zTunnel Knows to Route Through Waypoint -->
+<div class="section">
+    <h2>How Does zTunnel Know to Route Through the Waypoint?</h2>
+
+    <ol class="flow-steps">
+        <li>
+            <strong>Service owner deploys a Waypoint</strong> — They create a Gateway resource (Kubernetes Gateway API) that tells Istio: "this namespace/service has a Waypoint."
+        </li>
+        <li>
+            <strong>Istiod sees the Gateway resource</strong> — It deploys the Waypoint Envoy pod and registers it in the mesh topology.
+        </li>
+        <li>
+            <strong>Istiod pushes xDS to all zTunnels</strong> — The workload entry for the destination now includes a <code>waypoint</code> field pointing to the Waypoint's address.
+        </li>
+        <li>
+            <strong>Source zTunnel checks before sending</strong> — When a client connects to a destination, zTunnel looks up the destination and sees "this workload has a waypoint at 10.96.x.x:15008". It routes there instead of directly to the destination's zTunnel.
+        </li>
+    </ol>
+
+    <div class="diagram">
+<strong>What zTunnel receives via xDS (before Waypoint):</strong>
+
+{
+  "workload": "payment-pod-abc",
+  "addresses": ["10.244.2.5"],
+  "waypoint": <span style="color:#f47067;">null</span>,                  ← send directly to dst zTunnel
+  "protocol": "HBONE"
+}
+
+
+<strong>What zTunnel receives via xDS (after Waypoint deployed):</strong>
+
+{
+  "workload": "payment-pod-abc",
+  "addresses": ["10.244.2.5"],
+  "waypoint": <span style="color:#56d364;">"10.96.1.100:15008"</span>,   ← send to Waypoint first!
+  "protocol": "HBONE"
+}
+
+
+Source zTunnel's logic:
+  if destination.waypoint != null:
+      HBONE tunnel → waypoint address     (Waypoint will forward onward)
+  else:
+      HBONE tunnel → destination zTunnel   (direct, L4 only)
+    </div>
+</div>
+
+<!-- SECTION: Detailed Flow -->
+<div class="section">
+    <h2>Detailed Request Flow Through Waypoint</h2>
+
+    <div class="diagram">
+<span class="pod-color">Client App</span>     <span class="ztunnel-color">zTunnel(src)</span>        <span class="waypoint-color">Waypoint (Envoy)</span>           <span class="ztunnel-color">zTunnel(dst)</span>      <span class="pod-color">Server App</span>
+     │               │                    │                          │               │
+     │─ HTTP req ──▶│                    │                          │               │
+     │  GET /orders  │                    │                          │               │
+     │               │                    │                          │               │
+     │               │─ lookup dest       │                          │               │
+     │               │  "payment-svc"     │                          │               │
+     │               │  waypoint =        │                          │               │
+     │               │  10.96.1.100       │                          │               │
+     │               │                    │                          │               │
+     │               │══ HBONE mTLS ════▶│                          │               │
+     │               │  (to Waypoint)     │                          │               │
+     │               │                    │                          │               │
+     │               │                    │── terminate HBONE        │               │
+     │               │                    │── terminate mTLS         │               │
+     │               │                    │── see client identity:   │               │
+     │               │                    │   "sa/frontend"          │               │
+     │               │                    │                          │               │
+     │               │                    │── <span class="arrow">L7 processing:</span>         │               │
+     │               │                    │   ✓ HTTP route match     │               │
+     │               │                    │   ✓ AuthorizationPolicy  │               │
+     │               │                    │     (GET /orders: allow) │               │
+     │               │                    │   ✓ Rate limit check     │               │
+     │               │                    │   ✓ Add headers          │               │
+     │               │                    │   ✓ Record metrics       │               │
+     │               │                    │                          │               │
+     │               │                    │══ HBONE mTLS ═══════════▶│               │
+     │               │                    │   (to dst zTunnel,       │               │
+     │               │                    │    now as Waypoint's     │               │
+     │               │                    │    identity)             │               │
+     │               │                    │                          │               │
+     │               │                    │                          │─ plain HTTP ─▶│
+     │               │                    │                          │  GET /orders   │
+     │               │                    │                          │               │
+     │               │                    │                          │◀─ 200 OK ─────│
+     │               │                    │                          │               │
+     │               │                    │◀═════════════════════════│               │
+     │               │                    │                          │               │
+     │               │                    │── <span class="arrow">L7 response processing:</span>│               │
+     │               │                    │   record latency         │               │
+     │               │                    │   record status code     │               │
+     │               │                    │                          │               │
+     │               │◀═══════════════════│                          │               │
+     │◀─ 200 OK ────│                    │                          │               │
+     │               │                    │                          │               │
+    </div>
+</div>
+
+<!-- SECTION: What Waypoint Can Do -->
+<div class="section">
+    <h2>What Can a Waypoint Do? (L7 Capabilities)</h2>
+
+    <table>
+        <tr>
+            <th>Capability</th>
+            <th>Example</th>
+            <th>Not possible with zTunnel alone</th>
+        </tr>
+        <tr>
+            <td><strong>HTTP routing</strong></td>
+            <td>Route /v2/* to canary deployment</td>
+            <td>zTunnel doesn't see URL paths</td>
+        </tr>
+        <tr>
+            <td><strong>Header-based authz</strong></td>
+            <td>Require valid JWT in Authorization header</td>
+            <td>zTunnel doesn't parse headers</td>
+        </tr>
+        <tr>
+            <td><strong>Method-level policy</strong></td>
+            <td>Allow GET, deny DELETE on same path</td>
+            <td>zTunnel only sees "connection to port 8080"</td>
+        </tr>
+        <tr>
+            <td><strong>Retries</strong></td>
+            <td>Retry on 503, max 3 attempts</td>
+            <td>Needs to parse HTTP response status</td>
+        </tr>
+        <tr>
+            <td><strong>Timeouts</strong></td>
+            <td>15s timeout on /api/slow-report</td>
+            <td>Per-route timeouts need URL matching</td>
+        </tr>
+        <tr>
+            <td><strong>Fault injection</strong></td>
+            <td>Add 5s delay to 10% of requests for chaos testing</td>
+            <td>Needs L7 interception</td>
+        </tr>
+        <tr>
+            <td><strong>Rate limiting</strong></td>
+            <td>100 req/s per calling service</td>
+            <td>Needs request counting, not just connections</td>
+        </tr>
+        <tr>
+            <td><strong>Request mirroring</strong></td>
+            <td>Copy traffic to shadow service for testing</td>
+            <td>Needs to duplicate at HTTP level</td>
+        </tr>
+        <tr>
+            <td><strong>L7 metrics</strong></td>
+            <td>p99 latency, error rate by status code, req/s</td>
+            <td>zTunnel only has L4 metrics (bytes, connections)</td>
+        </tr>
+        <tr>
+            <td><strong>Header manipulation</strong></td>
+            <td>Add x-request-id, strip internal headers</td>
+            <td>Needs HTTP parsing</td>
+        </tr>
+    </table>
+</div>
+
+<!-- SECTION: Scope -->
+<div class="section">
+    <h2>Waypoint Scope: Per-Namespace vs Per-Service</h2>
+
+    <h3>Per-namespace Waypoint (handles all services in a namespace)</h3>
+    <div class="diagram">
+# One Waypoint for the entire namespace
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: namespace-waypoint
+  namespace: production
+  labels:
+    istio.io/waypoint-for: service    # handles all services in this ns
+spec:
+  gatewayClassName: istio-waypoint
+  listeners:
+    - name: mesh
+      port: 15008
+      protocol: HBONE
+
+
+Result:
+┌────────────────── production namespace ──────────────────┐
+│                                                          │
+│  <span class="waypoint-color">┌──────────────────────┐</span>                               │
+│  <span class="waypoint-color">│  Waypoint (shared)    │</span>   ← all inbound L7 traffic    │
+│  <span class="waypoint-color">│  for all services     │</span>      to this namespace goes   │
+│  <span class="waypoint-color">│  in this namespace    │</span>      through this one Waypoint │
+│  <span class="waypoint-color">└──────────────────────┘</span>                               │
+│         │          │          │                          │
+│         ▼          ▼          ▼                          │
+│  <span class="pod-color">┌────────┐  ┌────────┐  ┌────────┐</span>                     │
+│  <span class="pod-color">│ svc-A  │  │ svc-B  │  │ svc-C  │</span>                     │
+│  <span class="pod-color">└────────┘  └────────┘  └────────┘</span>                     │
+│                                                          │
+└──────────────────────────────────────────────────────────┘
+    </div>
+
+    <h3>Per-service Waypoint (handles one specific service)</h3>
+    <div class="diagram">
+# Waypoint only for the payment service
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: payment-waypoint
+  namespace: production
+  labels:
+    istio.io/waypoint-for: service
+spec:
+  gatewayClassName: istio-waypoint
+  listeners:
+    - name: mesh
+      port: 15008
+      protocol: HBONE
+
+---
+# Attach it to a specific service
+apiVersion: v1
+kind: Service
+metadata:
+  name: payment-service
+  namespace: production
+  labels:
+    istio.io/use-waypoint: payment-waypoint    # ← this service uses this Waypoint
+spec:
+  ...
+
+
+Result:
+┌────────────────── production namespace ──────────────────┐
+│                                                          │
+│  <span class="waypoint-color">┌───────────────────────┐</span>                              │
+│  <span class="waypoint-color">│  payment-waypoint      │</span>   ← only payment traffic    │
+│  <span class="waypoint-color">│  (dedicated)           │</span>      goes through this       │
+│  <span class="waypoint-color">└───────────┬───────────┘</span>                              │
+│             │                                            │
+│             ▼                                            │
+│  <span class="pod-color">┌────────────────┐</span>   <span class="pod-color">┌────────┐  ┌────────┐</span>            │
+│  <span class="pod-color">│ payment-service│</span>   <span class="pod-color">│ svc-B  │  │ svc-C  │</span>  ← no     │
+│  <span class="pod-color">│ (L7 processed) │</span>   <span class="pod-color">│(L4 only│  │(L4 only│</span>    Waypoint│
+│  <span class="pod-color">└────────────────┘</span>   <span class="pod-color">└────────┘  └────────┘</span>            │
+│                                                          │
+└──────────────────────────────────────────────────────────┘
+    </div>
+
+    <div class="key-point">
+        <strong>Granularity = cost control.</strong> Only services that need L7 features get a Waypoint. A namespace with 50 services might only have 2 that need HTTP routing or L7 authz — only those 2 pay the cost of Envoy processing.
+    </div>
+</div>
+
+<!-- SECTION: Sidecar vs Waypoint Comparison -->
+<div class="section">
+    <h2>Waypoint vs Sidecar: The Architecture Shift</h2>
+
+    <div class="diagram">
+<strong>Sidecar model (Istio classic):</strong>
+
+  Every pod gets its own Envoy, regardless of whether it needs L7.
+
+  ┌─────────────────┐  ┌─────────────────┐  ┌─────────────────┐
+  │ Pod A           │  │ Pod B           │  │ Pod C           │
+  │ ┌─────┐┌─────┐ │  │ ┌─────┐┌─────┐ │  │ ┌─────┐┌─────┐ │
+  │ │ App ││Envoy│ │  │ │ App ││Envoy│ │  │ │ App ││Envoy│ │
+  │ └─────┘└─────┘ │  │ └─────┘└─────┘ │  │ └─────┘└─────┘ │
+  └─────────────────┘  └─────────────────┘  └─────────────────┘
+
+  - 100 pods = 100 Envoys = 100 × ~50MB RAM = 5 GB baseline
+  - Each Envoy gets full mesh config via xDS (even if it only calls 2 services)
+  - Startup latency: Envoy must be ready before app can serve
+  - Lifecycle coupling: Envoy restart = pod restart
+
+
+<strong>Ambient model (zTunnel + Waypoint):</strong>
+
+  zTunnel handles L4 for all pods. Waypoint only deployed where L7 is needed.
+
+  ┌─────────┐  ┌─────────┐  ┌─────────┐
+  │  Pod A  │  │  Pod B  │  │  Pod C  │     ← no sidecars!
+  │  (app)  │  │  (app)  │  │  (app)  │
+  └─────────┘  └─────────┘  └─────────┘
+
+  <span class="ztunnel-color">┌───────────────────────────────────────────┐</span>
+  <span class="ztunnel-color">│  zTunnel (1 per node, handles L4 for all) │</span>    ← shared, lightweight
+  <span class="ztunnel-color">└───────────────────────────────────────────┘</span>
+
+  <span class="waypoint-color">┌─────────────────┐</span>
+  <span class="waypoint-color">│  Waypoint        │</span>    ← only if Pod B needs L7 policies
+  <span class="waypoint-color">│  (for Pod B only)│</span>       deployed separately, scales independently
+  <span class="waypoint-color">└─────────────────┘</span>
+
+  - 100 pods = 1 zTunnel/node + maybe 2 Waypoints = fraction of the memory
+  - No lifecycle coupling (app pod ≠ proxy pod)
+  - Waypoint scales on its own HPA
+  - Only gets xDS config relevant to services it handles
+    </div>
+
+    <table>
+        <tr>
+            <th>Aspect</th>
+            <th>Sidecar</th>
+            <th>Waypoint</th>
+        </tr>
+        <tr>
+            <td>Deployment</td>
+            <td>Inside every pod (injected)</td>
+            <td>Standalone pod, separate lifecycle</td>
+        </tr>
+        <tr>
+            <td>Scaling</td>
+            <td>Scales 1:1 with pods (wasteful)</td>
+            <td>Scales independently (HPA by load)</td>
+        </tr>
+        <tr>
+            <td>Memory overhead</td>
+            <td>~50MB per pod (adds up fast)</td>
+            <td>One Envoy shared across many services</td>
+        </tr>
+        <tr>
+            <td>Config scope</td>
+            <td>Gets entire mesh config</td>
+            <td>Gets only its service's config</td>
+        </tr>
+        <tr>
+            <td>Failure blast radius</td>
+            <td>Sidecar crash = pod loses networking</td>
+            <td>Waypoint crash = L7 features unavailable, L4 still works</td>
+        </tr>
+        <tr>
+            <td>Upgrade path</td>
+            <td>Rolling restart of all pods</td>
+            <td>Restart Waypoint pods only</td>
+        </tr>
+        <tr>
+            <td>Who owns it</td>
+            <td>Coupled to app team's pod</td>
+            <td>Platform team can manage independently</td>
+        </tr>
+    </table>
+</div>
+
+<!-- SECTION: Waypoint Identity -->
+<div class="section">
+    <h2>Waypoint Identity & Trust</h2>
+    <p>The Waypoint has its own SPIFFE identity and participates in mTLS:</p>
+
+    <div class="diagram">
+<strong>Identity chain for a request through Waypoint:</strong>
+
+  Hop 1: src-zTunnel ──mTLS──▶ Waypoint
+          Client identity:   spiffe://cluster.local/ns/frontend/sa/web-app
+          Server identity:   spiffe://cluster.local/ns/production/sa/waypoint
+
+  Hop 2: Waypoint ──mTLS──▶ dst-zTunnel
+          Client identity:   spiffe://cluster.local/ns/production/sa/waypoint
+          Server identity:   spiffe://cluster.local/ns/production/sa/payment-svc
+
+
+<strong>The Waypoint preserves the original caller info via HBONE headers:</strong>
+
+  When the Waypoint forwards traffic to the destination, it includes
+  metadata about who the original caller was (passed securely in HBONE
+  headers that only zTunnel/Waypoint can set — apps can't forge them).
+
+  Destination's AuthorizationPolicy can still say:
+    "allow only from sa/web-app" — even though the mTLS cert is the Waypoint's.
+    The Waypoint is trusted to relay the original identity truthfully.
+    </div>
+
+    <div class="key-point">
+        <strong>Trust model:</strong> The destination zTunnel trusts the Waypoint (verified via mTLS) to accurately report who the original caller was. This is similar to how a reverse proxy adds <code>X-Forwarded-For</code> — except it's cryptographically backed by mTLS, not a spoofable header.
+    </div>
+</div>
+
+<!-- SECTION: Creating a Waypoint -->
+<div class="section">
+    <h2>Creating a Waypoint: Step by Step</h2>
+
+    <div class="diagram">
+# Step 1: Create the Waypoint (using istioctl or Gateway resource)
+$ istioctl waypoint apply --namespace production --name my-waypoint
+
+# This creates:
+#   - A Gateway resource
+#   - Istiod sees it, deploys the Waypoint pod
+#   - All zTunnels get updated xDS with waypoint routing info
+
+# Step 2: Verify it's running
+$ kubectl get pods -n production -l istio.io/gateway-name=my-waypoint
+NAME                           READY   STATUS    RESTARTS   AGE
+my-waypoint-7f8b9c6d4-xk2p9   1/1     Running   0          30s
+
+# Step 3: Verify zTunnels know about it
+$ istioctl proxy-config workload ztunnel-xxxxx | grep payment
+payment-pod-abc    10.244.2.5    waypoint=10.96.1.100    HBONE
+
+# Step 4: Apply L7 policies (now they'll be enforced by the Waypoint)
+$ kubectl apply -f - <<EOF
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: payment-l7-policy
+  namespace: production
+spec:
+  targetRefs:
+    - kind: Service
+      name: payment-service
+  rules:
+    - from:
+        - source:
+            principals: ["cluster.local/ns/frontend/sa/web-app"]
+      to:
+        - operation:
+            methods: ["GET"]         # ← L7! Only GET allowed
+            paths: ["/api/orders/*"] # ← L7! Only this path
+EOF
+    </div>
+
+    <div class="warning-point">
+        <strong>Without the Waypoint:</strong> This L7 policy would be silently ignored! zTunnel can't enforce method/path rules. Istiod will log a warning if you apply L7 policies to services without a Waypoint.
+    </div>
+</div>
+
+<!-- SECTION: When NOT to Use Waypoint -->
+<div class="section">
+    <h2>When Do You NOT Need a Waypoint?</h2>
+
+    <div class="diagram">
+<strong>Skip the Waypoint if you only need:</strong>
+
+  ✓ Encryption (mTLS)                           → zTunnel handles it
+  ✓ Identity-based access control (L4)          → zTunnel handles it
+  ✓ "Service A can talk to Service B" policies  → zTunnel handles it
+  ✓ TCP-level metrics (connections, bytes)      → zTunnel handles it
+
+
+<strong>Deploy a Waypoint if you need:</strong>
+
+  ✗ HTTP method/path-based policies     → needs HTTP parsing
+  ✗ Traffic splitting (canary, A/B)     → needs routing rules
+  ✗ Retries / timeouts per route        → needs L7 awareness
+  ✗ Rate limiting per caller            → needs request counting
+  ✗ JWT validation                      → needs header parsing
+  ✗ Request-level observability         → needs L7 metrics
+  ✗ Header manipulation                 → needs HTTP access
+  ✗ Agent Gateway features              → needs body inspection
+    </div>
+
+    <div class="key-point">
+        <strong>Rule of thumb:</strong> If your AuthorizationPolicy only uses <code>principals</code> (identity) and <code>ports</code> — zTunnel is enough. The moment you add <code>methods</code>, <code>paths</code>, or <code>headers</code> — you need a Waypoint.
+    </div>
+</div>
+
+<!-- SECTION: Waypoint + Agent Gateway -->
+<div class="section">
+    <h2>Waypoint as Agent Gateway</h2>
+    <p>Connecting back to the Agent Gateway explainer — a Waypoint IS the natural place to add agent-specific L7 processing:</p>
+
+    <div class="diagram">
+<strong>Standard Waypoint:</strong>       HTTP routing, retries, L7 authz, metrics
+<strong>Agent Waypoint:</strong>          All the above + LLM parsing + tool tracking + guardrails
+
+
+How to extend a Waypoint into an Agent Gateway:
+
+┌──────────────────────────────────────────────────────────────┐
+│  Waypoint Pod                                                 │
+│                                                               │
+│  ┌─────────────────────────────────────────────────────────┐ │
+│  │  Envoy                                                   │ │
+│  │                                                          │ │
+│  │  Filter chain:                                           │ │
+│  │    1. [rbac]         ← standard L7 authz                 │ │
+│  │    2. [ext_proc] ───────▶ AI processing sidecar          │ │
+│  │    3. [router]       ← forward to destination            │ │
+│  │                                                          │ │
+│  └─────────────────────────────────────────────────────────┘ │
+│                                                               │
+│  ┌─────────────────────────────────────────────────────────┐ │
+│  │  AI Processor (ext_proc sidecar container)               │ │
+│  │                                                          │ │
+│  │  - Parse OpenAI/Anthropic request bodies                 │ │
+│  │  - Enforce token budgets                                 │ │
+│  │  - Apply prompt guardrails                               │ │
+│  │  - Track agent sessions                                  │ │
+│  │  - Strip forbidden tool calls from responses             │ │
+│  └─────────────────────────────────────────────────────────┘ │
+└──────────────────────────────────────────────────────────────┘
+
+  Same infrastructure, same xDS config flow, same deployment model.
+  Just add an ext_proc container to the Waypoint pod.
+    </div>
+
+    <div class="key-point">
+        <strong>This is the production pattern:</strong> You don't build a separate "Agent Gateway" from scratch — you extend the existing Waypoint with AI-aware processing. The Waypoint already handles mTLS termination, identity extraction, and L7 routing. You just add a filter that understands LLM protocols.
+    </div>
+</div>
+
+<!-- SECTION: TL;DR -->
+<div class="section">
+    <h2>TL;DR</h2>
+    <div class="diagram" style="font-size: 0.9rem;">
+<strong>Waypoint proxy =</strong> A shared Envoy pod that handles L7 processing for traffic
+                   entering a service (or namespace). Deployed only where needed.
+
+<strong>Why it exists:</strong>
+  zTunnel is intentionally L4-only (fast, simple, per-node).
+  When you need L7 (HTTP routing, method authz, retries), you opt in with a Waypoint.
+
+<strong>Where it sits:</strong>
+  Client → zTunnel(src) → <span class="waypoint-color">Waypoint</span> → zTunnel(dst) → Server
+  (adds 1-2 extra TCP hops, but only for services that opted in)
+
+<strong>How zTunnel knows to use it:</strong>
+  Istiod pushes updated xDS: "this service has waypoint=10.96.x.x"
+  Source zTunnel routes there instead of directly to destination.
+
+<strong>Key properties:</strong>
+  - Destination-side (owned by service owner, invisible to callers)
+  - Shared (one Waypoint per namespace or per service, not per pod)
+  - Independent lifecycle (scales, upgrades, crashes without affecting pods)
+  - Progressive (start with L4 only, add Waypoint when you need L7)
+
+<strong>Mental model:</strong>
+  zTunnel = highway toll booth (checks your pass, lets you through)
+  Waypoint = customs inspection (opens the package, checks contents)
+  Most traffic just needs the toll booth. Some needs customs.
+    </div>
+</div>
+
+</body>
+</html>
