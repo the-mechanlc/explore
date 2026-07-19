@@ -1,6 +1,6 @@
 # explore
 
-Standalone HTML explainers, served as a static site via GitHub Pages.
+Standalone, self-contained HTML explainers on assorted technical topics, served as a static site via GitHub Pages.
 
 ## Live site
 
